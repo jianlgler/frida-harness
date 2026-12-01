@@ -56,43 +56,44 @@ def test_native_split():
     check("native template keeps the getModule() 16/17 fallback", "Process.getModuleByName" in tpl)
 
 
-def test_templating_and_concatenation():
-    print("== build_stealth_prelude_js ==")
+def test_prelude_and_agent_loading():
+    print("== build_stealth_prelude_js (plain JS only) ==")
     m = load()
     port = 0x4F2A
 
-    # Point the compiled-agent path at a guaranteed-missing file: full mode must
-    # warn and fall back to native-only, never crash.
-    missing = os.path.join(tempfile.gettempdir(), "definitely-not-built-xyz.js")
-    if os.path.exists(missing):
-        os.remove(missing)
-    m.JAVA_AGENT_COMPILED = missing
-
     full = m.build_stealth_prelude_js("full", port)
+    proc = m.build_stealth_prelude_js("proc_only", port)
+    passive = m.build_stealth_prelude_js("passive", port)
+
     check("full: port hex substituted (4F2A)", 'var PORT_HEX   = "4F2A";' in full)
     check("full: FULL_MODE true", "var FULL_MODE  = true;" in full)
     check("full: no leftover __PLACEHOLDER__ tokens", not re.findall(r"__[A-Z0-9_]+__", full))
     check("full: rpc fallback present", "rpc.exports" in full)
-    # `Java.use(` only ever appears in the compiled agent, never the native
-    # template (the string "android.os.Build" does, in a comment, so don't use
-    # that as the marker).
-    check("full (agent missing): no Java hooks injected", "Java.use(" not in full)
+    # The prelude is plain JS; the Java bundle is loaded as a SEPARATE script,
+    # never concatenated here (a frida-compile bundle can't be concatenated into
+    # a plain script). `Java.use(` only ever appears in the compiled agent.
+    check("full: Java bundle NOT concatenated into prelude", "Java.use(" not in full)
+    check("proc_only: FULL_MODE false", "var FULL_MODE  = false;" in proc)
+    check("passive: only the rpc fallback",
+          "Interceptor.attach" not in passive and "[Stealth Mode: PASSIVE]" in passive)
 
-    # Now point it at a temp file standing in for the frida-compile output.
+    print("== load_java_agent_bundle ==")
+    missing = os.path.join(tempfile.gettempdir(), "definitely-not-built-xyz.js")
+    if os.path.exists(missing):
+        os.remove(missing)
+    m.JAVA_AGENT_COMPILED = missing
+    check("missing bundle -> None", m.load_java_agent_bundle() is None)
+
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-        fh.write('send("[Stealth][Java] COMPILED_AGENT_MARKER"); // android.os.Build\n')
+        fh.write("FAKE_BUNDLE_CONTENT\n")
         agent_path = fh.name
     try:
         m.JAVA_AGENT_COMPILED = agent_path
-        full2 = m.build_stealth_prelude_js("full", port)
-        proc = m.build_stealth_prelude_js("proc_only", port)
-        passive = m.build_stealth_prelude_js("passive", port)
-
-        check("full: compiled agent concatenated", "COMPILED_AGENT_MARKER" in full2)
-        check("proc_only: agent NOT included", "COMPILED_AGENT_MARKER" not in proc)
-        check("proc_only: FULL_MODE false", "var FULL_MODE  = false;" in proc)
-        check("passive: only the rpc fallback",
-              "Interceptor.attach" not in passive and "[Stealth Mode: PASSIVE]" in passive)
+        loaded = m.load_java_agent_bundle()
+        check("present bundle -> contents returned", bool(loaded) and "FAKE_BUNDLE_CONTENT" in loaded)
+        # The prelude must still ignore the bundle file even when it exists.
+        check("full: prelude still ignores the bundle file",
+              "FAKE_BUNDLE_CONTENT" not in m.build_stealth_prelude_js("full", port))
     finally:
         os.remove(agent_path)
 
@@ -115,7 +116,7 @@ def test_target_act_normalization():
 
 if __name__ == "__main__":
     test_native_split()
-    test_templating_and_concatenation()
+    test_prelude_and_agent_loading()
     test_target_act_normalization()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAILURE(S): {_fails}")

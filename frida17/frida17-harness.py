@@ -385,9 +385,11 @@ rpc.exports = {
 """
 
 
-def _load_compiled_java_agent():
-    """Read the frida-compile'd Java-bridge agent, or None if it hasn't been
-    built yet. On Frida 17 this is the ONLY way to get the Java-layer spoofs."""
+def load_java_agent_bundle():
+    """Read the frida-compile'd Java-bridge agent bundle, or None if it has not
+    been built yet. This is the frida-compile output (a `📦` module bundle), NOT
+    plain JS — it must be injected as its OWN script (see instrument_process),
+    never concatenated into another script's source."""
     try:
         with open(JAVA_AGENT_COMPILED, "r", encoding="utf-8") as f:
             return f.read()
@@ -396,6 +398,10 @@ def _load_compiled_java_agent():
 
 
 def build_stealth_prelude_js(mode: str, port: int) -> str:
+    """Build the PLAIN-JS prelude (native stealth + RPC fallback). The Java
+    layer is deliberately NOT included here: on Frida 17 it is a frida-compile
+    bundle that is loaded as a separate script, because the bundle format cannot
+    be concatenated into a plain script (its leading marker is a lexer error)."""
     if mode == "passive":
         return "// [Stealth Mode: PASSIVE]\n" + _RPC_FALLBACK_JS
 
@@ -406,21 +412,7 @@ def build_stealth_prelude_js(mode: str, port: int) -> str:
         .replace("__PORT_HEX__", port_hex)
         .replace("__FULL_MODE__", enable_full)
     )
-
-    parts = [native]
-    if mode == "full":
-        java_agent = _load_compiled_java_agent()
-        if java_agent:
-            parts.append("// ---- compiled frida-java-bridge agent ----\n" + java_agent)
-        else:
-            print(
-                "[!] WARNING: compiled Java agent not found at\n"
-                f"      {JAVA_AGENT_COMPILED}\n"
-                "    Java-layer anti-detection is DISABLED (native layer still active).\n"
-                "    Build it with:  cd frida17 && npm install && npm run build"
-            )
-    parts.append(_RPC_FALLBACK_JS)
-    return "\n".join(parts)
+    return native + "\n" + _RPC_FALLBACK_JS
 # -----------------------------------------------------------------------------
 
 # ------------------ GLOBAL STATE & THREAD-SAFE ROOT RUNNER--------------------
@@ -446,6 +438,12 @@ try:
 except FileNotFoundError:
     print(f"[!] Warning: {SCRIPT_PATH} not found. Running with stealth prelude only.")
     USER_JS = ""
+
+# The Frida 17 Java layer, loaded once as a separate frida-compile bundle. In
+# "full" mode it is injected as its own script alongside the plain prelude.
+# (The "not built" warning is emitted in main(), not here, so importing this
+# module for tests/tools stays quiet.)
+JAVA_AGENT_JS = load_java_agent_bundle()
 
 
 def adb_root_cmd(cmd: str, timeout: float = 8.0) -> str:
@@ -609,6 +607,17 @@ def instrument_process(device, pid, proc_name, combined_js):
         script.load()
         with keep_alive_lock:
             keep_alive.append((session, script))
+
+        # Frida 17: the Java layer is a frida-compile bundle (📦 format) that
+        # cannot be concatenated into the plain script above, so inject it as
+        # its own script in the same session. Skipped if not built / not full.
+        if STEALTH_MODE == "full" and JAVA_AGENT_JS:
+            java_script = session.create_script(JAVA_AGENT_JS)
+            java_script.on("message", on_message(pid, proc_name + " [java]"))
+            java_script.load()
+            with keep_alive_lock:
+                keep_alive.append((session, java_script))
+
         print(f"[+] Injected [{STEALTH_MODE.upper()}] + {SCRIPT_PATH} into {proc_name} (PID: {pid})")
 
         with pid_lock:
@@ -675,6 +684,13 @@ def launch_frida_cli(rand_port: int, target_pid: int):
 
 # ----------------MAIN EXECUTION WITH 3-TIER CASCADING SPAWN-------------------
 def main():
+    if STEALTH_MODE == "full" and JAVA_AGENT_JS is None:
+        print(
+            "[!] WARNING: compiled Java agent not found at\n"
+            f"      {JAVA_AGENT_COMPILED}\n"
+            "    Java-layer anti-detection is DISABLED (native layer still active).\n"
+            "    Build it with:  cd frida17 && npm install && npm run build"
+        )
     start_stealth_environment()
     rand_port = server_state["port"]
     combined_js = build_stealth_prelude_js(STEALTH_MODE, rand_port) + "\n" + USER_JS

@@ -82,11 +82,18 @@ def main():
                 messages.append(str(message.get("payload")))
 
     session = device.attach(pid)
+    # Plain prelude: native stealth + RPC fallback + the user-JS marker.
     script = session.create_script(payload)
     script.on("message", on_message)
-    script.load()          # agent top-level + Java.perform hooks run here
+    script.load()
+    # Frida 17: the Java agent is a frida-compile bundle and must be loaded as
+    # its OWN script (it cannot be concatenated into the plain script above).
+    agent_src = open(mod.JAVA_AGENT_COMPILED, encoding="utf-8").read()
+    java_script = session.create_script(agent_src)
+    java_script.on("message", on_message)
+    java_script.load()     # its top-level installs the Java hooks on ART
     device.resume(pid)
-    print(f"[*] injected into PID {pid}, resumed")
+    print(f"[*] injected prelude + Java agent into PID {pid}, resumed")
 
     # The 'hooks installed' send fires at load for a zygote-forked app (ART is
     # already present), but give it a window in case it's deferred past resume.
