@@ -1,0 +1,57 @@
+name: CI
+
+# No rooted Android device or frida-server exists on GitHub runners, so the
+# end-to-end injection path cannot be tested here. 
+# This CI proves:
+#   * both harnesses byte-compile and their offline logic tests pass;
+#   * the Frida 17 Java-bridge agent actually compiles with frida-compile.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    name: Python — compile + offline tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Byte-compile both harnesses
+        run: python -m py_compile frida16/frida-harness.py frida17/frida17-harness.py
+
+      - name: Frida 16 offline tests
+        run: python frida16/test_harness.py
+
+      - name: Frida 17 offline tests
+        run: python frida17/test_harness17.py
+
+  agent-build:
+    name: Frida 17 agent — frida-compile
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frida17
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install agent dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Compile the Java-bridge agent
+        run: npm run build
+
+      - name: Verify the bundle embeds the agent hooks
+        run: |
+          test -s agent/stealth-java.compiled.js
+          grep -q "android.os.Build" agent/stealth-java.compiled.js
+          grep -q "frida-java-bridge hooks installed" agent/stealth-java.compiled.js
+          echo "OK: frida-compile produced a bundle containing the Java hooks"

@@ -1,0 +1,96 @@
+name: e2e-emulator
+
+# End-to-end smoke test on a HEADLESS, ROOTED x86_64 Android emulator.
+# Separate from the default CI (ci.yml) because emulator runs are slow and can
+# be flaky, so this is manual + nightly, not per-push.
+#
+# What it proves: the Frida 17 payload (native + the frida-compile'd
+# frida-java-bridge agent + RPC fallback) injects into a freshly spawned app,
+# the evaljs RPC responds, and — the point — the compiled Java-bridge agent
+# actually loads and runs on a real ART VM under Frida 17.
+#
+# What it does NOT prove: that the stealth defeats a real detector (needs a
+# detector APK), nor the harness's server-rename / spawn-gating orchestration.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *" # nightly 04:00 UTC
+
+jobs:
+  smoke:
+    name: Frida 17 payload smoke (emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34]
+    steps:
+      - uses: actions/checkout@v4
+
+      # KVM acceleration for the emulator (standard on GitHub Linux runners).
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Frida (Python) + tools
+        run: pip install --upgrade frida frida-tools
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the Frida 17 Java agent
+        working-directory: frida17
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      # Download the frida-server whose version matches the pip-installed client,
+      # so the two never drift. x86_64 to match the KVM emulator.
+      - name: Fetch matching frida-server (x86_64)
+        run: |
+          set -e
+          VER=$(python -c "import frida; print(frida.__version__)")
+          echo "frida version: $VER"
+          URL="https://github.com/frida/frida/releases/download/${VER}/frida-server-${VER}-android-x86_64.xz"
+          echo "downloading $URL"
+          curl -fL "$URL" -o frida-server.xz
+          unxz frida-server.xz
+          chmod +x frida-server
+          echo "FRIDA_SERVER=$PWD/frida-server" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Boot emulator + run smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis # non-Play image -> `adb root` works
+          arch: x86_64
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -e
+            adb wait-for-device
+            adb root
+            adb wait-for-device
+            PORT=27042
+            adb push "$FRIDA_SERVER" /data/local/tmp/frida-server
+            adb shell chmod 755 /data/local/tmp/frida-server
+            adb shell "nohup /data/local/tmp/frida-server -l 127.0.0.1:$PORT >/dev/null 2>&1 &"
+            sleep 3
+            adb forward tcp:$PORT tcp:$PORT
+            FRIDA_HOST=127.0.0.1:$PORT SMOKE_TARGET=com.android.settings \
+              python frida17/smoke_test.py
