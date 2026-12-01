@@ -81,16 +81,18 @@ jobs:
           arch: x86_64
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
+          # NOTE: android-emulator-runner executes each line of this script in
+          # its OWN `sh -c`, so shell variables do NOT persist across lines and
+          # a trailing `\` continuation would split a command. Only environment
+          # variables (e.g. $FRIDA_SERVER via $GITHUB_ENV) survive. So the port
+          # is hardcoded and the python invocation is kept on a single line.
           script: |
-            set -e
             adb wait-for-device
             adb root
             adb wait-for-device
-            PORT=27042
             adb push "$FRIDA_SERVER" /data/local/tmp/frida-server
             adb shell chmod 755 /data/local/tmp/frida-server
-            adb shell "nohup /data/local/tmp/frida-server -l 127.0.0.1:$PORT >/dev/null 2>&1 &"
-            sleep 3
-            adb forward tcp:$PORT tcp:$PORT
-            FRIDA_HOST=127.0.0.1:$PORT SMOKE_TARGET=com.android.settings \
-              python frida17/smoke_test.py
+            adb shell "nohup /data/local/tmp/frida-server -l 127.0.0.1:27042 >/dev/null 2>&1 &"
+            sleep 5
+            adb forward tcp:27042 tcp:27042
+            FRIDA_HOST=127.0.0.1:27042 SMOKE_TARGET=com.android.settings python frida17/smoke_test.py
